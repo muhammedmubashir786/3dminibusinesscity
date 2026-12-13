@@ -4,6 +4,12 @@ import AddToCartButton from "../../../components/AddToCartButton";
 import ProductGallery from "../../../components/ProductGallery";
 import { createClient } from "../../../lib/supabase/server";
 import {
+  extractInventoryQuantity,
+  productStockLabel,
+  resolveSimpleProductStock,
+  type InventoryEmbed,
+} from "../../../lib/cart-quote";
+import {
   orderedProductImages,
   type ProductImageData,
 } from "../../../lib/product-images";
@@ -49,6 +55,7 @@ type ProductDetail = Pick<
   shops: Pick<ShopRow, "name" | "slug"> | null;
   product_images: ProductImageData[];
   product_variants: ProductVariantData[];
+  inventory?: InventoryEmbed;
 };
 
 // products.id is a uuid column: a malformed id makes Postgres throw 22P02
@@ -62,13 +69,6 @@ function formatPrice(amount: number): string {
     currency: "INR",
     maximumFractionDigits: 2,
   }).format(amount);
-}
-
-function stockLabel(status: string): string {
-  if (status === "in_stock") return "In stock";
-  if (status === "low_stock") return "Low stock";
-  if (status === "out_of_stock") return "Out of stock";
-  return status;
 }
 
 // --- pure helpers start (kept free of imports/JSX so they can be tested) ---
@@ -171,7 +171,8 @@ export default async function ProductDetailPage({
       categories ( name, slug ),
       shops ( name, slug ),
       product_images ( storage_path, alt_text, position, is_primary ),
-      product_variants ( id, sku, storage, ram, color, model, price, inventory ( quantity ) )
+      product_variants ( id, sku, storage, ram, color, model, price, inventory ( quantity ) ),
+      inventory ( quantity )
     `
     )
     .eq("id", id)
@@ -228,6 +229,9 @@ export default async function ProductDetailPage({
   let isAddToCartDisabled = false;
   let addToCartDisabledReason: string | undefined;
   let selectedStock: number | undefined;
+  const simpleStock = !hasVariants
+    ? resolveSimpleProductStock(product.stock_status, product.inventory)
+    : null;
 
   if (hasVariants) {
     if (!selected) {
@@ -239,18 +243,18 @@ export default async function ProductDetailPage({
         isAddToCartDisabled = true;
         addToCartDisabledReason = availabilityLabel(state);
       } else {
-        const invRow = Array.isArray(selected.inventory)
-          ? selected.inventory[0]
-          : selected.inventory;
-        if (invRow && Number.isFinite(Number(invRow.quantity))) {
-          selectedStock = Number(invRow.quantity);
+        const qty = extractInventoryQuantity(selected.inventory);
+        if (qty !== null) {
+          selectedStock = qty;
         }
       }
     }
-  } else {
-    if (product.stock_status !== "in_stock") {
+  } else if (simpleStock) {
+    if (!simpleStock.isAvailable) {
       isAddToCartDisabled = true;
-      addToCartDisabledReason = stockLabel(product.stock_status);
+      addToCartDisabledReason = simpleStock.notice ?? undefined;
+    } else {
+      selectedStock = simpleStock.maxStock;
     }
   }
 
@@ -379,12 +383,16 @@ export default async function ProductDetailPage({
                 <p
                   className={
                     "text-sm shrink-0 " +
-                    (product.stock_status === "in_stock"
-                      ? "text-green-700"
-                      : "text-neutral-500")
+                    (!simpleStock?.isAvailable
+                      ? "text-neutral-500"
+                      : simpleStock.isLowStock
+                        ? "text-amber-700"
+                        : "text-green-700")
                   }
                 >
-                  {stockLabel(product.stock_status)}
+                  {simpleStock && !simpleStock.isAvailable
+                    ? simpleStock.notice ?? "Out of stock"
+                    : productStockLabel(product.stock_status)}
                 </p>
               )}
             </div>

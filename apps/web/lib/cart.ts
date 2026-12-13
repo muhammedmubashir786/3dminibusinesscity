@@ -135,11 +135,17 @@ export function serializeCart(cart: StoredCart): string {
   });
 }
 
+export type AddItemResult = {
+  items: CartItem[];
+  status: "added" | "at_max_qty" | "cart_full" | "out_of_stock" | "invalid";
+  addedQuantity: number;
+};
+
 /**
- * Adds an item to the cart or increments its quantity.
- * If maxStock is given, clamps quantity to available stock (and MAX_QTY_PER_LINE).
+ * Attempts to add an item to the cart or increment its quantity, reporting
+ * whether anything was added or a limit (stock/line/cart cap) was reached.
  */
-export function addItem(
+export function tryAddItem(
   items: ReadonlyArray<CartItem>,
   newItem: {
     productId: string;
@@ -147,8 +153,10 @@ export function addItem(
     quantity?: number;
   },
   maxStock?: number
-): CartItem[] {
-  if (!isValidUuid(newItem.productId)) return [...items];
+): AddItemResult {
+  if (!isValidUuid(newItem.productId)) {
+    return { items: [...items], status: "invalid", addedQuantity: 0 };
+  }
 
   const variantId =
     newItem.variantId && isValidUuid(newItem.variantId)
@@ -162,7 +170,9 @@ export function addItem(
       ? Math.min(maxStock, MAX_QTY_PER_LINE)
       : MAX_QTY_PER_LINE;
 
-  if (ceiling <= 0) return [...items];
+  if (ceiling <= 0) {
+    return { items: [...items], status: "out_of_stock", addedQuantity: 0 };
+  }
 
   const addQty = Math.max(1, Math.min(newItem.quantity ?? 1, ceiling));
   const existingIndex = items.findIndex(
@@ -171,27 +181,54 @@ export function addItem(
 
   if (existingIndex >= 0) {
     const existing = items[existingIndex]!;
+    if (existing.quantity >= ceiling) {
+      return { items: [...items], status: "at_max_qty", addedQuantity: 0 };
+    }
     const nextQty = Math.min(existing.quantity + addQty, ceiling);
     const updated = [...items];
     updated[existingIndex] = {
       ...existing,
       quantity: nextQty,
     };
-    return updated;
+    return {
+      items: updated,
+      status: "added",
+      addedQuantity: nextQty - existing.quantity,
+    };
   }
 
   if (items.length >= MAX_LINES) {
-    return [...items];
+    return { items: [...items], status: "cart_full", addedQuantity: 0 };
   }
 
-  return [
-    ...items,
-    {
-      productId,
-      variantId,
-      quantity: addQty,
-    },
-  ];
+  return {
+    items: [
+      ...items,
+      {
+        productId,
+        variantId,
+        quantity: addQty,
+      },
+    ],
+    status: "added",
+    addedQuantity: addQty,
+  };
+}
+
+/**
+ * Adds an item to the cart or increments its quantity.
+ * If maxStock is given, clamps quantity to available stock (and MAX_QTY_PER_LINE).
+ */
+export function addItem(
+  items: ReadonlyArray<CartItem>,
+  newItem: {
+    productId: string;
+    variantId?: string | null;
+    quantity?: number;
+  },
+  maxStock?: number
+): CartItem[] {
+  return tryAddItem(items, newItem, maxStock).items;
 }
 
 /**

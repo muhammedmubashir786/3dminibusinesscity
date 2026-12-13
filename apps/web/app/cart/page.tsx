@@ -5,64 +5,15 @@ import { useEffect, useMemo, useState } from "react";
 import ProductImage from "../../components/ProductImage";
 import { useCart } from "../../components/CartProvider";
 import {
+  type CartQuoteResponse,
+  type QuotedCartLine,
+} from "../../lib/cart-quote";
+import {
   calculateLineTotal,
   calculateSubtotal,
   lineKey,
-  MAX_QTY_PER_LINE,
   type CartItem,
 } from "../../lib/cart";
-import {
-  primaryProductImage,
-  type ProductImageData,
-} from "../../lib/product-images";
-import {
-  availabilityLabel,
-  discountInfo,
-  variantAvailability,
-  variantLabel,
-} from "../../lib/product-variants";
-import { createClient } from "../../lib/supabase/client";
-
-type CartProductVariant = {
-  id: string;
-  sku: string;
-  storage: string | null;
-  ram: string | null;
-  color: string | null;
-  model: string | null;
-  price: number;
-  inventory: { quantity: number } | { quantity: number }[] | null;
-};
-
-type CartProduct = {
-  id: string;
-  name: string;
-  slug: string;
-  price: number;
-  sale_price: number | null;
-  stock_status: string;
-  shops: { id: string; name: string; slug: string } | null;
-  product_images: ProductImageData[];
-  product_variants: CartProductVariant[];
-};
-
-type ResolvedLine = {
-  key: string;
-  item: CartItem;
-  product: CartProduct | null;
-  shopId: string;
-  shopName: string;
-  shopSlug: string | null;
-  title: string;
-  variantTitle: string | null;
-  href: string;
-  image: ReturnType<typeof primaryProductImage>;
-  unitPrice: number;
-  isAvailable: boolean;
-  availabilityNotice: string | null;
-  maxStock: number;
-  lineTotal: number;
-};
 
 function formatPrice(amount: number): string {
   return new Intl.NumberFormat("en-IN", {
@@ -72,233 +23,139 @@ function formatPrice(amount: number): string {
   }).format(amount);
 }
 
-function stockLabel(status: string): string {
-  switch (status) {
-    case "in_stock":
-      return "In stock";
-    case "out_of_stock":
-      return "Out of stock";
-    case "discontinued":
-      return "Discontinued";
-    case "preorder":
-      return "Pre-order";
-    default:
-      return status;
-  }
-}
-
 export default function CartPage() {
   const { items, isLoaded, updateQuantity, removeItem, clearCart } = useCart();
-  const [productsData, setProductsData] = useState<Record<string, CartProduct>>({});
-  const [fetchedIds, setFetchedIds] = useState<string[]>([]);
+  const [quote, setQuote] = useState<CartQuoteResponse | null>(null);
+  const [quotedKeys, setQuotedKeys] = useState<string[]>([]);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retryTrigger, setRetryTrigger] = useState<number>(0);
 
-  // Canonical key of unique product IDs required by current cart items
-  const targetIdsKey = useMemo(() => {
-    return Array.from(new Set(items.map((i) => i.productId))).sort().join(",");
-  }, [items]);
+  // Canonical signature including quantities so quantity changes also re-quote
+  // live pricing and stock limits from the server.
+  const itemsPayloadKey = useMemo(() => JSON.stringify(items), [items]);
+  const currentLineKeys = useMemo(
+    () => items.map((item) => lineKey(item.productId, item.variantId)),
+    [items]
+  );
 
-  const currentIds = useMemo(() => {
-    return targetIdsKey.length > 0 ? targetIdsKey.split(",") : [];
-  }, [targetIdsKey]);
-
-  // Pending if cart has items whose details have not yet been fetched from Supabase
-  const pending = useMemo(() => {
-    if (!isLoaded || currentIds.length === 0) return false;
-    const fetchedSet = new Set(fetchedIds);
-    return currentIds.some((id) => !fetchedSet.has(id));
-  }, [isLoaded, currentIds, fetchedIds]);
+  // Show the initial loading spinner if any cart line has never been quoted yet
+  // (prevents flashing "Product no longer available" / Rs 0.00 before quote resolves).
+  const pendingInitial = useMemo(() => {
+    if (!isLoaded || currentLineKeys.length === 0) return false;
+    if (!quote) return true;
+    const quotedSet = new Set(quotedKeys);
+    return currentLineKeys.some((key) => !quotedSet.has(key));
+  }, [isLoaded, currentLineKeys, quote, quotedKeys]);
 
   useEffect(() => {
     if (!isLoaded) return;
-    if (currentIds.length === 0) {
-      setProductsData({});
-      setFetchedIds([]);
+    if (items.length === 0) {
+      setQuote(null);
+      setQuotedKeys([]);
+      setIsRefreshing(false);
       setLoadError(null);
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setLoadError(null);
+    setIsRefreshing(true);
 
-    const fetchDetails = async () => {
+    const fetchQuote = async () => {
       try {
-        const supabase = createClient();
-        const { data, error } = await supabase
-          .from("products")
-          .select(
-            `
-            id,
-            name,
-            slug,
-            price,
-            sale_price,
-            stock_status,
-            shops ( id, name, slug ),
-            product_images ( storage_path, alt_text, position, is_primary ),
-            product_variants ( id, sku, storage, ram, color, model, price, inventory ( quantity ) )
-          `
-          )
-          .in("id", currentIds);
+        const res = await fetch("/api/cart/quote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items }),
+          cache: "no-store",
+          signal: controller.signal,
+        });
 
-        if (cancelled) return;
-        if (error) {
-          console.error(error);
-          setLoadError("Could not load product details. Please check your connection and try again.");
-        } else if (data) {
-          const map: Record<string, CartProduct> = {};
-          for (const raw of data as unknown as CartProduct[]) {
-            map[raw.id] = raw;
-          }
-          // Replace-on-success ensures stale or removed products are cleanly pruned
-          setProductsData(map);
-          setFetchedIds(currentIds);
-        } else {
-          // Handle the case where both error and data are null
-          console.error("No data or error returned from products query");
-          setLoadError("Could not load product details. Please check your connection and try again.");
+        const payload = (await res.json().catch(() => null)) as
+          | CartQuoteResponse
+          | { error?: string }
+          | null;
+
+        if (controller.signal.aborted) return;
+
+        if (!res.ok || !payload || !("lines" in payload)) {
+          const message =
+            payload && "error" in payload && typeof payload.error === "string"
+              ? payload.error
+              : "Could not validate cart items. Please check your connection and try again.";
+          setLoadError(message);
+          setIsRefreshing(false);
+          return;
         }
+
+        setQuote(payload);
+        setQuotedKeys(payload.lines.map((line) => line.key));
+        setIsRefreshing(false);
       } catch (err: unknown) {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         console.error(err);
-        setLoadError("Could not load product details. Please check your connection and try again.");
+        setLoadError(
+          "Could not validate cart items. Please check your connection and try again."
+        );
+        setIsRefreshing(false);
       }
     };
 
-    fetchDetails();
+    fetchQuote();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [targetIdsKey, currentIds, isLoaded, retryTrigger]);
+  }, [itemsPayloadKey, items, isLoaded, retryTrigger]);
 
-  const resolvedLines: ResolvedLine[] = useMemo(() => {
-    return items.map((item) => {
-      const product = productsData[item.productId] ?? null;
-      const key = lineKey(item.productId, item.variantId);
+  const itemsByKey = useMemo(() => {
+    const map = new Map<string, CartItem>();
+    for (const item of items) {
+      map.set(lineKey(item.productId, item.variantId), item);
+    }
+    return map;
+  }, [items]);
 
-      if (!product) {
+  const quotedLines = useMemo(() => {
+    const lines = quote?.lines ?? [];
+    return lines
+      .filter((line) => itemsByKey.has(line.key))
+      .map((line) => {
+        const liveQty = itemsByKey.get(line.key)!.quantity;
+        if (liveQty === line.requestedQuantity) return line;
+        const effectiveQuantity = line.isAvailable
+          ? Math.min(liveQty, line.maxStock)
+          : 0;
+        const stockExceeded = line.isAvailable && liveQty > line.maxStock;
         return {
-          key,
-          item,
-          product: null,
-          shopId: "unavailable",
-          shopName: "Unavailable items",
-          shopSlug: null,
-          title: "Product no longer available",
-          variantTitle: null,
-          href: `/products/${item.productId}`,
-          image: null,
-          unitPrice: 0,
-          isAvailable: false,
-          availabilityNotice: "This product was removed or is not available.",
-          maxStock: 0,
-          lineTotal: 0,
+          ...line,
+          requestedQuantity: liveQty,
+          effectiveQuantity,
+          stockExceeded,
+          availabilityNotice: stockExceeded
+            ? `Only ${line.maxStock} available in stock (subtotal reflects ${effectiveQuantity}).`
+            : line.isLowStock
+              ? "Low stock"
+              : line.isAvailable
+                ? null
+                : line.availabilityNotice,
+          lineTotal: line.isAvailable
+            ? calculateLineTotal(line.unitPrice, effectiveQuantity)
+            : 0,
         };
-      }
-
-      const shop = product.shops;
-      const shopId = shop?.id ?? "unknown";
-      const shopName = shop?.name ?? "Direct / Partner Shop";
-      const shopSlug = shop?.slug ?? null;
-      const image = primaryProductImage(product.product_images, product.name);
-
-      if (item.variantId) {
-        const variant = product.product_variants?.find(
-          (v) => v.id.toLowerCase() === item.variantId?.toLowerCase()
-        );
-        if (!variant) {
-          return {
-            key,
-            item,
-            product,
-            shopId,
-            shopName,
-            shopSlug,
-            title: product.name,
-            variantTitle: "Selected option",
-            href: `/products/${product.id}`,
-            image,
-            unitPrice: 0,
-            isAvailable: false,
-            availabilityNotice: "This option is no longer available.",
-            maxStock: 0,
-            lineTotal: 0,
-          };
-        }
-
-        const state = variantAvailability(variant.inventory);
-        const isAvailable = state === "in_stock";
-        const unitPrice = Number(variant.price) || 0;
-        const invRow = Array.isArray(variant.inventory)
-          ? variant.inventory[0]
-          : variant.inventory;
-        const stockQty =
-          invRow && Number.isFinite(Number(invRow.quantity))
-            ? Number(invRow.quantity)
-            : MAX_QTY_PER_LINE;
-        const maxStock = Math.min(stockQty, MAX_QTY_PER_LINE);
-        const availabilityNotice = isAvailable ? null : availabilityLabel(state);
-        const lineTotal = calculateLineTotal(unitPrice, item.quantity);
-
-        return {
-          key,
-          item,
-          product,
-          shopId,
-          shopName,
-          shopSlug,
-          title: product.name,
-          variantTitle: variantLabel(variant),
-          href: `/products/${product.id}?variant=${variant.id}`,
-          image,
-          unitPrice,
-          isAvailable,
-          availabilityNotice,
-          maxStock,
-          lineTotal,
-        };
-      }
-
-      const isAvailable = product.stock_status === "in_stock";
-      const disc = discountInfo(product.price, product.sale_price);
-      const unitPrice = disc ? disc.salePrice : Number(product.price) || 0;
-      const maxStock = MAX_QTY_PER_LINE;
-      const availabilityNotice = isAvailable
-        ? null
-        : stockLabel(product.stock_status) || "Out of stock";
-      const lineTotal = calculateLineTotal(unitPrice, item.quantity);
-
-      return {
-        key,
-        item,
-        product,
-        shopId,
-        shopName,
-        shopSlug,
-        title: product.name,
-        variantTitle: null,
-        href: `/products/${product.id}`,
-        image,
-        unitPrice,
-        isAvailable,
-        availabilityNotice,
-        maxStock,
-        lineTotal,
-      };
-    });
-  }, [items, productsData]);
+      });
+  }, [quote, itemsByKey]);
 
   const shopGroups = useMemo(() => {
     const groups: {
       shopId: string;
       shopName: string;
       shopSlug: string | null;
-      lines: ResolvedLine[];
+      lines: QuotedCartLine[];
     }[] = [];
 
-    for (const line of resolvedLines) {
+    for (const line of quotedLines) {
       let group = groups.find((g) => g.shopId === line.shopId);
       if (!group) {
         group = {
@@ -312,28 +169,27 @@ export default function CartPage() {
       group.lines.push(line);
     }
     return groups;
-  }, [resolvedLines]);
+  }, [quotedLines]);
 
   const subtotal = useMemo(
     () =>
       calculateSubtotal(
-        resolvedLines.map((l) => ({
-          lineTotal: l.lineTotal,
-          isAvailable: l.isAvailable,
+        quotedLines.map((line) => ({
+          lineTotal: line.lineTotal,
+          isAvailable: line.isAvailable,
         }))
       ),
-    [resolvedLines]
+    [quotedLines]
   );
-
   const availableCount = useMemo(
     () =>
-      resolvedLines
-        .filter((l) => l.isAvailable)
-        .reduce((sum, l) => sum + l.item.quantity, 0),
-    [resolvedLines]
+      quotedLines
+        .filter((line) => line.isAvailable)
+        .reduce((sum, line) => sum + line.effectiveQuantity, 0),
+    [quotedLines]
   );
-
-  const hasUnavailableItems = resolvedLines.some((l) => !l.isAvailable);
+  const hasUnavailableItems = quotedLines.some((line) => !line.isAvailable);
+  const hasStockWarnings = quotedLines.some((line) => line.stockExceeded);
 
   if (!isLoaded) {
     return (
@@ -399,8 +255,7 @@ export default function CartPage() {
     );
   }
 
-  // While any cart product ID is pending initial fetch from Supabase
-  if (pending) {
+  if (pendingInitial) {
     if (loadError) {
       return (
         <main className="min-h-screen p-4 sm:p-8">
@@ -446,7 +301,8 @@ export default function CartPage() {
           <div>
             <h1 className="text-2xl font-semibold">Shopping Cart</h1>
             <p className="text-xs text-neutral-500 mt-1">
-              Guest cart saved to your browser
+              Guest cart saved to your browser ·{" "}
+              {isRefreshing ? "Updating live prices..." : "Live prices verified"}
             </p>
           </div>
           <div className="flex items-center gap-4">
@@ -467,8 +323,15 @@ export default function CartPage() {
         </div>
 
         {loadError && (
-          <div className="p-3 text-sm rounded-lg bg-red-50 text-red-700 border border-red-200">
-            Could not update live item status: {loadError}
+          <div className="p-3 text-sm rounded-lg bg-red-50 text-red-700 border border-red-200 flex items-center justify-between gap-4">
+            <span>Could not update live item status: {loadError}</span>
+            <button
+              type="button"
+              onClick={() => setRetryTrigger((c) => c + 1)}
+              className="text-xs font-medium underline shrink-0"
+            >
+              Retry
+            </button>
           </div>
         )}
 
@@ -530,9 +393,34 @@ export default function CartPage() {
                             )}
                           </div>
                           {line.availabilityNotice && (
-                            <p className="text-xs font-medium text-red-600">
-                              {line.availabilityNotice}
-                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p
+                                className={
+                                  "text-xs font-medium " +
+                                  (!line.isAvailable
+                                    ? "text-red-600"
+                                    : "text-amber-700")
+                                }
+                              >
+                                {line.availabilityNotice}
+                              </p>
+                              {line.isAvailable && line.stockExceeded && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateQuantity(
+                                      line.productId,
+                                      line.variantId,
+                                      line.maxStock,
+                                      line.maxStock
+                                    )
+                                  }
+                                  className="text-xs font-medium text-amber-800 underline hover:text-amber-900"
+                                >
+                                  Adjust to {line.maxStock}
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                       </div>
@@ -544,9 +432,9 @@ export default function CartPage() {
                             aria-label={`Decrease quantity of ${line.title}`}
                             onClick={() =>
                               updateQuantity(
-                                line.item.productId,
-                                line.item.variantId,
-                                line.item.quantity - 1,
+                                line.productId,
+                                line.variantId,
+                                line.requestedQuantity - 1,
                                 line.maxStock
                               )
                             }
@@ -555,20 +443,20 @@ export default function CartPage() {
                             −
                           </button>
                           <span className="w-6 text-center text-sm font-medium">
-                            {line.item.quantity}
+                            {line.requestedQuantity}
                           </span>
                           <button
                             type="button"
                             aria-label={`Increase quantity of ${line.title}`}
                             disabled={
                               !line.isAvailable ||
-                              line.item.quantity >= line.maxStock
+                              line.requestedQuantity >= line.maxStock
                             }
                             onClick={() =>
                               updateQuantity(
-                                line.item.productId,
-                                line.item.variantId,
-                                line.item.quantity + 1,
+                                line.productId,
+                                line.variantId,
+                                line.requestedQuantity + 1,
                                 line.maxStock
                               )
                             }
@@ -589,7 +477,7 @@ export default function CartPage() {
                           <button
                             type="button"
                             onClick={() =>
-                              removeItem(line.item.productId, line.item.variantId)
+                              removeItem(line.productId, line.variantId)
                             }
                             className="text-xs text-neutral-500 hover:text-red-600 transition-colors mt-1"
                           >
@@ -623,6 +511,13 @@ export default function CartPage() {
                 <span>{formatPrice(subtotal)}</span>
               </div>
             </div>
+
+            {hasStockWarnings && (
+              <p className="text-xs text-amber-700 bg-amber-50 p-2.5 rounded-lg border border-amber-200">
+                Some quantities exceed current stock. Line totals and subtotal
+                reflect available stock only.
+              </p>
+            )}
 
             {hasUnavailableItems && (
               <p className="text-xs text-amber-700 bg-amber-50 p-2.5 rounded-lg border border-amber-200">

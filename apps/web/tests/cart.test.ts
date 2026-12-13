@@ -9,6 +9,7 @@ import {
   parseStoredCart,
   serializeCart,
   addItem,
+  tryAddItem,
   updateQuantity,
   removeItem,
   countTotalItems,
@@ -266,4 +267,58 @@ test("calculateSubtotal: sums only available lines and handles decimal precision
   ];
   assert.equal(calculateSubtotal(lines), 114997.5);
   assert.equal(calculateSubtotal([]), 0);
+});
+
+// --- 8. tryAddItem status reporting ----------------------------------------
+
+test("tryAddItem: reports added, at_max_qty, cart_full, out_of_stock, and invalid", () => {
+  const added = tryAddItem([], { productId: P1, variantId: null, quantity: 2 }, 5);
+  assert.equal(added.status, "added");
+  assert.equal(added.addedQuantity, 2);
+  assert.equal(added.items[0]?.quantity, 2);
+
+  const partial = tryAddItem(
+    [{ productId: P1, variantId: null, quantity: 4 }],
+    { productId: P1, variantId: null, quantity: 3 },
+    5
+  );
+  assert.equal(partial.status, "added");
+  assert.equal(partial.addedQuantity, 1);
+  assert.equal(partial.items[0]?.quantity, 5);
+
+  const atLimit = tryAddItem(
+    [{ productId: P1, variantId: null, quantity: 5 }],
+    { productId: P1, variantId: null, quantity: 1 },
+    5
+  );
+  assert.equal(atLimit.status, "at_max_qty");
+  assert.equal(atLimit.addedQuantity, 0);
+
+  const atMaxConst = tryAddItem(
+    [{ productId: P1, variantId: null, quantity: MAX_QTY_PER_LINE }],
+    { productId: P1, variantId: null, quantity: 1 }
+  );
+  assert.equal(atMaxConst.status, "at_max_qty");
+  assert.equal(atMaxConst.addedQuantity, 0);
+
+  const full: CartItem[] = [];
+  for (let i = 0; i < MAX_LINES; i++) {
+    const hex = i.toString(16).padStart(8, "0");
+    full.push({
+      productId: `${hex}-0000-0000-0000-000000000000`,
+      variantId: null,
+      quantity: 1,
+    });
+  }
+  const cartFull = tryAddItem(full, { productId: P1, variantId: null, quantity: 1 });
+  assert.equal(cartFull.status, "cart_full");
+  assert.equal(cartFull.addedQuantity, 0);
+
+  const outOfStock = tryAddItem([], { productId: P1, variantId: null, quantity: 1 }, 0);
+  assert.equal(outOfStock.status, "out_of_stock");
+  assert.equal(outOfStock.addedQuantity, 0);
+
+  const invalid = tryAddItem([], { productId: "bad", variantId: null, quantity: 1 });
+  assert.equal(invalid.status, "invalid");
+  assert.equal(invalid.addedQuantity, 0);
 });
